@@ -3255,7 +3255,7 @@ protected
   function checkUseBeforeAssign2
     input Vector<InstNode> unassigned;
     input list<Statement> statements;
-    input Option<String> generatedName = NONE() "name of the generated function if checking generated code, where use before assign is an error";
+    input Option<Pointer<list<tuple<InstNode, SourceInfo>>>> generatedUses = NONE() "collects the uses before assign if checking generated code";
     output Boolean noReturn = false "True if an assert/terminate is definitely triggered";
   protected
     SourceInfo info;
@@ -3268,28 +3268,28 @@ protected
       () := match stmt
         case Statement.ASSIGNMENT()
           algorithm
-            checkUseBeforeAssignExp(unassigned, stmt.rhs, info, generatedName);
-            markAssignedOutput(unassigned, stmt.lhs, isSome(generatedName));
+            checkUseBeforeAssignExp(unassigned, stmt.rhs, info, generatedUses);
+            markAssignedOutput(unassigned, stmt.lhs, isSome(generatedUses));
           then
             ();
 
         case Statement.FOR()
           algorithm
             if isSome(stmt.range) then
-              checkUseBeforeAssignExp(unassigned, Util.getOption(stmt.range), info, generatedName);
+              checkUseBeforeAssignExp(unassigned, Util.getOption(stmt.range), info, generatedUses);
             end if;
 
             // generated functions are checked by name, so a local with the name of the
             // iterator is shadowed inside the loop and must not be matched
             shadowed := NONE();
-            if isSome(generatedName) then
+            if isSome(generatedUses) then
               (shadowed, index) := Vector.find(unassigned, function InstNode.nameEqual(node1 = stmt.iterator));
               if index > 0 then
                 Vector.remove(unassigned, index);
               end if;
             end if;
 
-            checkUseBeforeAssign2(unassigned, stmt.body, generatedName);
+            checkUseBeforeAssign2(unassigned, stmt.body, generatedUses);
 
             if isSome(shadowed) then
               Vector.push(unassigned, Util.getOption(shadowed));
@@ -3299,7 +3299,7 @@ protected
 
         case Statement.IF()
           algorithm
-            checkUseBeforeAssignIf(unassigned, stmt.branches, info, generatedName);
+            checkUseBeforeAssignIf(unassigned, stmt.branches, info, generatedUses);
           then
             ();
 
@@ -3310,9 +3310,9 @@ protected
               return;
             end if;
 
-            checkUseBeforeAssignExp(unassigned, stmt.condition, info, generatedName);
-            checkUseBeforeAssignExp(unassigned, stmt.message, info, generatedName);
-            checkUseBeforeAssignExp(unassigned, stmt.level, info, generatedName);
+            checkUseBeforeAssignExp(unassigned, stmt.condition, info, generatedUses);
+            checkUseBeforeAssignExp(unassigned, stmt.message, info, generatedUses);
+            checkUseBeforeAssignExp(unassigned, stmt.level, info, generatedUses);
           then
             ();
 
@@ -3325,8 +3325,8 @@ protected
 
         case Statement.WHILE()
           algorithm
-            checkUseBeforeAssignExp(unassigned, stmt.condition, info, generatedName);
-            checkUseBeforeAssign2(unassigned, stmt.body, generatedName);
+            checkUseBeforeAssignExp(unassigned, stmt.condition, info, generatedUses);
+            checkUseBeforeAssign2(unassigned, stmt.body, generatedUses);
           then
             ();
 
@@ -3379,14 +3379,14 @@ protected
     input Vector<InstNode> unassigned;
     input list<tuple<Expression, list<Statement>>> branches;
     input SourceInfo info;
-    input Option<String> generatedName = NONE();
+    input Option<Pointer<list<tuple<InstNode, SourceInfo>>>> generatedUses = NONE();
   protected
     Vector<InstNode> unassigned_branch;
     list<InstNode> assigned = {};
     Integer index;
   algorithm
     for b in branches loop
-      checkUseBeforeAssignExp(unassigned, Util.tuple21(b), info, generatedName);
+      checkUseBeforeAssignExp(unassigned, Util.tuple21(b), info, generatedUses);
     end for;
 
     // Check each branch separately, then assume that any variables that were
@@ -3394,7 +3394,7 @@ protected
     // the if-statement to avoid false positives.
     for b in branches loop
       unassigned_branch := Vector.copy(unassigned);
-      checkUseBeforeAssign2(unassigned_branch, Util.tuple22(b), generatedName);
+      checkUseBeforeAssign2(unassigned_branch, Util.tuple22(b), generatedUses);
 
       if Vector.size(unassigned) <> Vector.size(unassigned_branch) then
         assigned := listAppend(
@@ -3420,21 +3420,21 @@ protected
     input Vector<InstNode> unassigned;
     input Expression exp;
     input SourceInfo info;
-    input Option<String> generatedName = NONE();
+    input Option<Pointer<list<tuple<InstNode, SourceInfo>>>> generatedUses = NONE();
   algorithm
     Expression.apply(exp,
-      function checkUseBeforeAssignExp_traverse(unassigned = unassigned, info = info, generatedName = generatedName));
+      function checkUseBeforeAssignExp_traverse(unassigned = unassigned, info = info, generatedUses = generatedUses));
   end checkUseBeforeAssignExp;
 
   function checkUseBeforeAssignExp_traverse
     input Vector<InstNode> unassigned;
     input Expression exp;
     input SourceInfo info;
-    input Option<String> generatedName;
+    input Option<Pointer<list<tuple<InstNode, SourceInfo>>>> generatedUses;
   protected
     Integer index;
     InstNode node;
-    String fn_name;
+    Pointer<list<tuple<InstNode, SourceInfo>>> uses;
   algorithm
     () := match exp
       case Expression.CREF()
@@ -3442,7 +3442,7 @@ protected
         algorithm
           node := ComponentRef.node(ComponentRef.last(exp.cref));
 
-          if isSome(generatedName) then
+          if isSome(generatedUses) then
             (_, index) := Vector.find(unassigned, function InstNode.nameEqual(node1 = node));
           else
             (_, index) := Vector.find(unassigned, function InstNode.refEqual(node1 = node));
@@ -3451,15 +3451,12 @@ protected
           if index > 0 then
             Vector.remove(unassigned, index);
 
-            () := match generatedName
-              case SOME(fn_name)
+            () := match generatedUses
+              case SOME(uses)
                 algorithm
-                  // in generated functions a use before assign is provably an
-                  // error per the specification, and also a compiler bug
-                  Error.addSourceMessage(Error.GENERATED_FUNCTION_USE_BEFORE_ASSIGN,
-                    {InstNode.name(node), fn_name}, info);
+                  Pointer.update(uses, (node, info) :: Pointer.access(uses));
                 then
-                  fail();
+                  ();
 
               else
                 algorithm
@@ -3484,6 +3481,10 @@ protected
     output list<InstNode> uninitialized = {} "scalar variables not proven to always be assigned";
   protected
     Vector<InstNode> unassigned, not_proven;
+    Pointer<list<tuple<InstNode, SourceInfo>>> uses = Pointer.create({});
+    list<String> used;
+    InstNode var;
+    SourceInfo info;
     list<Statement> body;
     String fn_name;
     Integer index;
@@ -3505,7 +3506,19 @@ protected
     not_proven := Vector.copy(unassigned);
 
     // optimistic pass: leaves variables assigned on no path
-    checkUseBeforeAssign2(unassigned, body, SOME(fn_name));
+    checkUseBeforeAssign2(unassigned, body, SOME(uses));
+    used := list(InstNode.name(Util.tuple21(u)) for u in Pointer.access(uses));
+
+    // a use before assign is a compiler bug, unless the differentiated function has it already
+    for u in listReverse(Pointer.access(uses)) loop
+      (var, info) := u;
+      if isSourceUseBeforeAssign(InstNode.name(var), used) then
+        uninitialized := var :: uninitialized;
+      else
+        Error.addSourceMessage(Error.GENERATED_FUNCTION_USE_BEFORE_ASSIGN, {InstNode.name(var), fn_name}, info);
+        fail();
+      end if;
+    end for;
     // pessimistic pass: leaves variables not assigned on every path
     markProvenAssigned(not_proven, body);
 
@@ -3531,6 +3544,21 @@ protected
       end if;
     end for;
   end checkUseBeforeAssignGenerated;
+
+  function isSourceUseBeforeAssign
+    "true for a variable of the differentiated function, and for the derivative $fDER_x of a
+     variable x that is also used before it is assigned"
+    input String name;
+    input list<String> used;
+    output Boolean res;
+  protected
+    String base = name;
+  algorithm
+    while StringUtil.startsWith(base, "$fDER_") loop
+      base := substring(base, 7, stringLength(base));
+    end while;
+    res := not StringUtil.startsWith(base, "$") and (base == name or listMember(base, used));
+  end isSourceUseBeforeAssign;
 
   function initializeUninitialized
     "Prepends '<var> := 0' statements for generated-function variables that
