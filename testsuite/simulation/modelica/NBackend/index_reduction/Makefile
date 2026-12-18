@@ -19,6 +19,7 @@ partialStateOrderPartner.mos\
 sumConstraints.mos\
 asscDelta.mos\
 asscZeroRow.mos\
+earlierDummyStates.mos\
 
 # test that currently fail. Move up when fixed.
 # Run make failingtest
