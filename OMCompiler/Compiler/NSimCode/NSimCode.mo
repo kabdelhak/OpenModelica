@@ -63,6 +63,7 @@ protected
   // NF imports
   import BuiltinCall = NFBuiltinCall;
   import Call = NFCall;
+  import ComplexType = NFComplexType;
   import ComponentRef = NFComponentRef;
   import ConvertDAE = NFConvertDAE;
   import NFTyping.ExpOrigin;
@@ -70,6 +71,7 @@ protected
   import NFFunction.Function;
   import NFFlatten.FunctionTree;
   import NFInstNode.InstNode;
+  import InstUtil = NFInstUtil;
   import Statement = NFStatement;
   import Type = NFType;
 
@@ -352,7 +354,9 @@ public
           UnorderedMap<ComponentRef, SimStrongComponent.Block> equation_map;
           Option<DaeModeData> daeModeData;
           SimJacobian jacA, jacB, jacC, jacD, jacF, jacH, jacAdjoint, jacLfg, jacMrf, jacR0;
-          mapExp collect_literals, index_delays;
+          mapExp collect_literals, collect_used, index_delays;
+          list<tuple<Absyn.Path, Function>> used_functions;
+          UnorderedSet<Absyn.Path> used_records = UnorderedSet.new(AbsynUtil.pathHash, AbsynUtil.pathEqual);
           UnorderedMap<Expression, DelayBuffers> delay_map = UnorderedMap.new<DelayBuffers>(Expression.hash, Expression.isEqual);
           Pointer<Integer> delay_size = Pointer.create(0);
           list<tuple<Expression, list<SimIterator>>> delayedExps;
@@ -364,14 +368,13 @@ public
             simCodeIndices.resizable := varData.resizable;
             funcMap := BackendDAE.getFunctionMap(bdae);
 
-            // get and replace all literals in functions
+            // get and replace all literals
             // Not a default on the declaration above: the bootstrap compiler
             // does not record a package dependency for a call that only appears
             // in a local's default, and this is NSimCode's sole use of Pointer,
             // so the generated C would lose its #include.
             literals_idx := Pointer.create(0);
             collect_literals := function Expression.fakeMap(func = function Expression.replaceLiteral(map = literals_map, idx_ptr = literals_idx));
-            UnorderedMap.apply(funcMap, function Function.mapExp(mapFn = collect_literals, mapParameters = true, mapBody = true));
 
             // create sim vars before everything else
             residual_vars                       := BackendDAE.getLoopResiduals(bdae);
@@ -445,18 +448,6 @@ public
 
             // ToDo add event system
 
-            // ToDo:
-            // this has to be adapted at some point SimCodeFuntion needs to be translated
-            // to new simcode and literals have to be based on new Expressions.
-            // Will probably be mostly the same in all other regards
-            directory := ProgramUtil.getFileDir(AbsynUtil.pathToCref(name), program);
-            // The OB function tree is needed both here and when dumping the flat model,
-            // but converting it is destructive so return it to avoid doing it again.
-            oldFunctionTree := ConvertDAE.convertFunctionTree(FunctionTree.fromList(list(tpl for tpl guard(not hasExternalObjectArrayField(Util.tuple22(tpl))) in UnorderedMap.toList(funcMap))));
-            (libs, libPaths, externalFunctionIncludes, includeDirs, recordDecls, functions, _) := SimCodeUtilShared.createFunctions(program, oldFunctionTree);
-            makefileParams  := OldSimCodeFunctionUtil.createMakefileParams(includeDirs, libs, libPaths, false, false);
-            fileName        := System.basename(AbsynUtil.classFilename(ProgramUtil.getPathedClassInProgram(name, program)));
-
             // min, max and nominal attributes that have to be evaluated after the parameters, they come
             // before the parameters in the info file, so they need indices in that order
             (min, max, nominal, simCodeIndices) := SimStrongComponent.Block.createAttributeBlocks(
@@ -529,30 +520,46 @@ public
             delayedExps         := list((indexDelay(Util.tuple21(tpl), delay_map, delay_size, Util.tuple22(Util.tuple22(tpl))), Util.tuple22(Util.tuple22(tpl))) for tpl in UnorderedMap.toList(delay_map));
             eventInfo.delays    := delayedExps;
 
-            // replace literal expressions
-            generic_loop_calls  := list(SimGenericCall.mapShallow(call, collect_literals) for call in generic_loop_calls);
-            jacobians           := list(SimJacobian.mapExp(jac, collect_literals) for jac in jacobians);
-            independent         := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in independent);
-            allSim              := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in allSim);
-            ode                 := list(list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in lst) for lst in ode);
-            algebraic           := list(list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in lst) for lst in algebraic);
-            clockedPartitions   := list(SimPartition.mapShallow(part, collect_literals) for part in clockedPartitions);
-            nominal             := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in nominal);
-            min                 := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in min);
-            max                 := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in max);
-            param               := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in param);
-            no_ret              := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in no_ret);
-            algorithms          := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in algorithms);
-            event_blocks        := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in event_blocks);
-            jac_blocks          := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in jac_blocks);
-            start               := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in start);
-            init                := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in init);
-            init_0              := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in init_0);
-            init_no_ret         := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in init_no_ret);
-            linearLoops         := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in linearLoops);
-            nonlinearLoops      := list(SimStrongComponent.Block.mapShallow(blck, collect_literals) for blck in nonlinearLoops);
-            daeModeData         := Util.applyOption(daeModeData, function DaeModeData.mapShallow(func = collect_literals));
+            // replace literal expressions and collect the used records
+            collect_used        := function collectLiterals(func = collect_literals, used = used_records);
+            generic_loop_calls  := list(SimGenericCall.mapShallow(call, collect_used) for call in generic_loop_calls);
+            jacobians           := list(SimJacobian.mapExp(jac, collect_used) for jac in jacobians);
+            independent         := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in independent);
+            allSim              := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in allSim);
+            ode                 := list(list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in lst) for lst in ode);
+            algebraic           := list(list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in lst) for lst in algebraic);
+            clockedPartitions   := list(SimPartition.mapShallow(part, collect_used) for part in clockedPartitions);
+            nominal             := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in nominal);
+            min                 := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in min);
+            max                 := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in max);
+            param               := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in param);
+            no_ret              := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in no_ret);
+            algorithms          := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in algorithms);
+            event_blocks        := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in event_blocks);
+            jac_blocks          := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in jac_blocks);
+            start               := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in start);
+            init                := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in init);
+            init_0              := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in init_0);
+            init_no_ret         := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in init_no_ret);
+            linearLoops         := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in linearLoops);
+            nonlinearLoops      := list(SimStrongComponent.Block.mapShallow(blck, collect_used) for blck in nonlinearLoops);
+            daeModeData         := Util.applyOption(daeModeData, function DaeModeData.mapShallow(func = collect_used));
+            // the functions that are left, their literals follow the ones of the simulation code
+            used_functions      := usedFunctions(funcMap, used_records);
+            used_functions      := list((Util.tuple21(tpl), Function.mapExp(Util.tuple22(tpl), collect_literals)) for tpl in used_functions);
             literals            := UnorderedMap.keyList(literals_map);
+
+            // ToDo:
+            // this has to be adapted at some point SimCodeFuntion needs to be translated
+            // to new simcode and literals have to be based on new Expressions.
+            // Will probably be mostly the same in all other regards
+            directory := ProgramUtil.getFileDir(AbsynUtil.pathToCref(name), program);
+            // The OB function tree is needed both here and when dumping the flat model,
+            // but converting it is destructive so return it to avoid doing it again.
+            oldFunctionTree := ConvertDAE.convertFunctionTree(FunctionTree.fromList(used_functions));
+            (libs, libPaths, externalFunctionIncludes, includeDirs, recordDecls, functions, _) := SimCodeUtilShared.createFunctions(program, oldFunctionTree);
+            makefileParams  := OldSimCodeFunctionUtil.createMakefileParams(includeDirs, libs, libPaths, false, false);
+            fileName        := System.basename(AbsynUtil.classFilename(ProgramUtil.getPathedClassInProgram(name, program)));
 
             (modelInfo, simCodeIndices) := ModelInfo.create(vars, name, fileName, directory, functions, linearLoops, nonlinearLoops, eventInfo, bdae.clockedInfo,
               List.sort(program.classes, AbsynUtil.classNameGreater), simCodeIndices);
@@ -920,6 +927,103 @@ public
     end getDirectoryAndLibs;
 
   protected
+    function collectLiterals
+      input output Expression exp;
+      input mapExp func;
+      input UnorderedSet<Absyn.Path> used;
+      partial function mapExp
+        input output Expression exp;
+      end mapExp;
+    algorithm
+      collectUsedRecords(exp, used);
+      exp := func(exp);
+    end collectLiterals;
+
+    function usedFunctions
+      "the functions without the default constructors of unused records"
+      input UnorderedMap<Absyn.Path, Function> funcMap;
+      input UnorderedSet<Absyn.Path> used "the records that the simulation code uses";
+      output list<tuple<Absyn.Path, Function>> functions = {};
+    protected
+      Function fn;
+    algorithm
+      for fn in UnorderedMap.valueList(funcMap) loop
+        if not Function.isDefaultRecordConstructor(fn) then
+          collectFunctionRecords(fn, used);
+        end if;
+      end for;
+      for tpl in UnorderedMap.toList(funcMap) loop
+        (_, fn) := tpl;
+        if not Function.isDefaultRecordConstructor(fn)
+          or (UnorderedSet.contains(Function.name(fn), used) and not hasExternalObjectArrayField(fn)) then
+          if not Flags.isSet(Flags.NF_SCALARIZE) then
+            // the code generation cannot read a member of all elements of a record array, e.g. sum(v.R)
+            fn := InstUtil.expandSlicedCrefsFunction(Function.name(fn), fn);
+          end if;
+          functions := (Function.name(fn), fn) :: functions;
+        end if;
+      end for;
+      functions := listReverse(functions);
+    end usedFunctions;
+
+    function collectUsedRecords
+      input Expression exp;
+      input UnorderedSet<Absyn.Path> used;
+    algorithm
+      Expression.apply(exp, function collectUsedRecord(used = used));
+    end collectUsedRecords;
+
+    function collectUsedRecord
+      input Expression exp;
+      input UnorderedSet<Absyn.Path> used;
+    algorithm
+      collectRecordType(Expression.typeOf(exp), used);
+    end collectUsedRecord;
+
+    function collectRecordType
+      input Type ty;
+      input UnorderedSet<Absyn.Path> used;
+    algorithm
+      () := match Type.arrayElementType(ty)
+        local
+          NFInstNode.ScopeRef con;
+        case Type.COMPLEX(complexTy = ComplexType.RECORD(constructor = con)) algorithm
+          for fn in Function.getCachedFuncs(InstNode.borrow(con)) loop
+            if not UnorderedSet.contains(Function.name(fn), used) then
+              UnorderedSet.add(Function.name(fn), used);
+              collectFunctionRecords(fn, used);
+            end if;
+          end for;
+        then ();
+        else ();
+      end match;
+    end collectRecordType;
+
+    function collectFunctionRecords
+      "the records of the variables and expressions of a function, also the fields of a record constructor"
+      input Function fn;
+      input UnorderedSet<Absyn.Path> used;
+    algorithm
+      for node in fn.inputs loop
+        collectRecordType(InstNode.getType(node), used);
+      end for;
+      for node in fn.outputs loop
+        collectRecordType(InstNode.getType(InstNode.fromHandle(node)), used);
+      end for;
+      for node in fn.locals loop
+        collectRecordType(InstNode.getType(node), used);
+      end for;
+      Function.foldExp(fn, function foldUsedRecords(used = used), 0);
+    end collectFunctionRecords;
+
+    function foldUsedRecords
+      input Expression exp;
+      input UnorderedSet<Absyn.Path> used;
+      input output Integer dummy;
+    algorithm
+      collectUsedRecords(exp, used);
+    end foldUsedRecords;
+
     function hasExternalObjectArrayField
       "record constructors with external object array fields have no C representation.
       they are only collected because of record bindings that get split into fields."

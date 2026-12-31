@@ -1,0 +1,77 @@
+// name: recordArrayMembers
+// keywords: NewBackend, record, array, function
+// status: correct
+//
+// A function reads a member of all elements of an array of records. The record
+// Stack is not used by the simulation, so its default constructor is left out.
+
+loadString("
+package recordArrayMembers
+  record RC
+    parameter Real R = 1;
+    parameter Real C = 2;
+  end RC;
+  record Cell
+    parameter Real Q = 1;
+    parameter RC rc[2] = {RC(R = 3), RC(R = 5)};
+  end Cell;
+  record Stack
+    parameter Integer n = 2;
+    parameter RC rc[2] = {RC(R = 3), RC(R = 5)};
+    parameter Real w[n] = {k*rc[k].R for k in 1:n};
+    parameter Real R0 = sum(rc.R);
+  end Stack;
+  function sumCell
+    input Real u;
+    output Real s;
+  protected
+    Cell c;
+  algorithm
+    s := u*sum(c.rc.R);
+    annotation(Inline = false);
+  end sumCell;
+  function sumArray
+    input Real u;
+    input Integer n;
+    output Real s;
+  protected
+    RC v[n];
+  algorithm
+    for i in 1:n loop
+      v[i] := RC(R = i*u, C = i + u);
+    end for;
+    s := sum(v.R) + max(v[2:end].C);
+    annotation(Inline = false);
+  end sumArray;
+  model M
+    parameter Stack stack;
+    Real x = sumCell(time);
+    Real y = sumArray(time, 3);
+    Real z = (stack.R0 + stack.w[2])*time;
+  end M;
+end recordArrayMembers;
+"); getErrorString();
+
+setCommandLineOptions("--newBackend"); getErrorString();
+simulate(recordArrayMembers.M); getErrorString();
+val(x, 1.0);
+val(y, 1.0);
+val(z, 1.0);
+
+// Result:
+// true
+// ""
+// true
+// ""
+// record SimulationResult
+//     resultFile = "recordArrayMembers.M_res.mat",
+//     simulationOptions = "startTime = 0.0, stopTime = 1.0, numberOfIntervals = 500, tolerance = 1e-6, method = 'auto', fileNamePrefix = 'recordArrayMembers.M', options = '', outputFormat = 'mat', variableFilter = '.*', cflags = '', simflags = ''",
+//     messages = "LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.
+// LOG_SUCCESS       | info    | The simulation finished successfully.
+// "
+// end SimulationResult;
+// ""
+// 8.0
+// 10.0
+// 18.0
+// endResult
